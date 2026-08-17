@@ -202,11 +202,13 @@ defmodule AthanorWeb.RunnerChannel do
 
     with {:ok, runner} <- fetch_runner(runner_id),
          true <- secure_compare(runner.boot_token, boot_token),
+         :ok <- reject_burned_boot_token_replay(runner),
          {:ok, joined} <- burn_boot_token(runner) do
       {:ok, joined, joined.session_token}
     else
       {:error, :invalid_credentials, detail} -> {:error, :invalid_credentials, detail}
       false -> {:error, :invalid_credentials, "boot token mismatch"}
+      :burned_boot_token_replay -> {:error, :invalid_credentials, "burned boot token replay"}
       :credential_error -> {:error, :invalid_credentials, "boot token burned or expired"}
     end
   rescue
@@ -218,6 +220,17 @@ defmodule AthanorWeb.RunnerChannel do
 
   defp authenticate(_runner_id, _params),
     do: {:error, :invalid_credentials, "missing credentials"}
+
+  defp reject_burned_boot_token_replay(%Runner{boot_token_used_at: nil}), do: :ok
+
+  defp reject_burned_boot_token_replay(%Runner{} = runner) do
+    Logger.warning("runner_channel burned Boot Token replay detected for runner #{runner.id}",
+      runner_id: runner.id,
+      security_event: :burned_boot_token_replay
+    )
+
+    :burned_boot_token_replay
+  end
 
   defp fetch_runner(runner_id) do
     case maybe_inject_fetch_fault(runner_id) || Ash.get(Runner, runner_id) do

@@ -19,6 +19,8 @@ defmodule AthanorWeb.RunnerChannelRejectionTest do
   alias Athanor.Scheduler
   alias AthanorWeb.RunnerSocket
 
+  import ExUnit.CaptureLog
+
   setup do
     start_supervised!(Recorder)
 
@@ -41,6 +43,16 @@ defmodule AthanorWeb.RunnerChannelRejectionTest do
     subscribe_and_join(socket, "runner:v1:#{runner_id}", params)
   end
 
+  defp expire_boot_token(runner) do
+    runner
+    |> Ash.Changeset.for_update(:update, %{})
+    |> Ash.Changeset.force_change_attribute(
+      :boot_token_expires_at,
+      DateTime.add(DateTime.utc_now(), -1, :second)
+    )
+    |> Ash.update!()
+  end
+
   describe "invalid_credentials (fatal)" do
     test "an unknown Boot Token is rejected with invalid_credentials", %{runner: runner} do
       assert {:error, reply} = connect_and_join(runner.id, %{"boot_token" => "nope"})
@@ -52,6 +64,58 @@ defmodule AthanorWeb.RunnerChannelRejectionTest do
 
       assert {:error, reply} = connect_and_join(runner.id, %{"boot_token" => runner.boot_token})
       assert reply.reason == "invalid_credentials"
+    end
+
+    test "a reused (burned) Boot Token emits an internal warning without logging the token",
+         %{runner: runner} do
+      {:ok, _reply, _socket} = connect_and_join(runner.id, %{"boot_token" => runner.boot_token})
+
+      log =
+        capture_log(
+          [level: :warning, metadata: [:runner_id, :security_event]],
+          fn ->
+            assert {:error, reply} =
+                     connect_and_join(runner.id, %{"boot_token" => runner.boot_token})
+
+            assert reply.reason == "invalid_credentials"
+          end
+        )
+
+      assert log =~ "burned Boot Token replay"
+      assert log =~ "runner_id=#{runner.id}"
+      assert log =~ "security_event=burned_boot_token_replay"
+      refute log =~ runner.boot_token
+    end
+
+    test "unknown and expired Boot Tokens do not emit the burned-token replay warning",
+         %{runner: runner} do
+      unknown_log =
+        capture_log(
+          [level: :warning, metadata: [:runner_id, :security_event]],
+          fn ->
+            assert {:error, reply} = connect_and_join(runner.id, %{"boot_token" => "nope"})
+            assert reply.reason == "invalid_credentials"
+          end
+        )
+
+      expired = expire_boot_token(runner)
+
+      expired_log =
+        capture_log(
+          [level: :warning, metadata: [:runner_id, :security_event]],
+          fn ->
+            assert {:error, reply} =
+                     connect_and_join(expired.id, %{"boot_token" => expired.boot_token})
+
+            assert reply.reason == "invalid_credentials"
+          end
+        )
+
+      refute unknown_log =~ "burned Boot Token replay"
+      refute expired_log =~ "burned Boot Token replay"
+      refute unknown_log =~ "security_event=burned_boot_token_replay"
+      refute expired_log =~ "security_event=burned_boot_token_replay"
+      refute expired_log =~ expired.boot_token
     end
 
     test "missing params is rejected with invalid_credentials", %{runner: runner} do
