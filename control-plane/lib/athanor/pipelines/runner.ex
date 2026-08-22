@@ -128,12 +128,12 @@ defmodule Athanor.Pipelines.Runner do
     now = DateTime.utc_now()
 
     query =
-      from runner in __MODULE__,
+      from db_runner in __MODULE__,
         where:
-          runner.id == ^runner.id and
-            runner.boot_token == ^boot_token and
-            is_nil(runner.boot_token_used_at) and
-            runner.boot_token_expires_at >= ^now,
+          db_runner.id == ^runner.id and
+            db_runner.boot_token == ^boot_token and
+            is_nil(db_runner.boot_token_used_at) and
+            db_runner.boot_token_expires_at >= ^now,
         update: [
           set: [
             boot_token_used_at: ^now,
@@ -142,7 +142,7 @@ defmodule Athanor.Pipelines.Runner do
             updated_at: ^now
           ]
         ],
-        select: runner
+        select: db_runner
 
     case Repo.update_all(query, [], log: false, telemetry_event: false) do
       {1, [joined]} ->

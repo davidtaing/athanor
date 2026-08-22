@@ -250,12 +250,7 @@ defmodule AthanorWeb.RunnerChannel do
     end
   end
 
-  defp not_found?(%Ash.Error.Invalid{errors: errors}) do
-    Enum.any?(errors, fn
-      %Ash.Error.Query.NotFound{} -> true
-      _ -> false
-    end)
-  end
+  defp not_found?(error), do: contains_error?(error, Ash.Error.Query.NotFound)
 
   defp burn_boot_token(runner, boot_token) do
     runner
@@ -278,15 +273,10 @@ defmodule AthanorWeb.RunnerChannel do
     end
   end
 
-  defp stale_record?(%Ash.Error.Invalid{errors: errors}) do
-    Enum.any?(errors, fn
-      %Ash.Error.Changes.StaleRecord{} -> true
-      _ -> false
-    end)
-  end
+  defp stale_record?(error), do: contains_error?(error, Ash.Error.Changes.StaleRecord)
 
   defp classify_failed_burn(runner_id, boot_token) do
-    case fetch_runner(runner_id) do
+    case fetch_runner_for_failed_burn(runner_id) do
       {:ok, %Runner{} = runner} ->
         if not is_nil(runner.boot_token_used_at) and secure_compare(runner.boot_token, boot_token) do
           reject_burned_boot_token_replay(runner)
@@ -297,6 +287,14 @@ defmodule AthanorWeb.RunnerChannel do
       {:error, :invalid_credentials, _detail} ->
         :credential_error
     end
+  rescue
+    _error ->
+      :credential_error
+  end
+
+  defp fetch_runner_for_failed_burn(runner_id) do
+    maybe_inject_classification_fetch_fault(runner_id)
+    fetch_runner(runner_id)
   end
 
   # Test seam: a configured Runner id forces a transient internal fault during
@@ -319,6 +317,17 @@ defmodule AthanorWeb.RunnerChannel do
   defp maybe_inject_fetch_fault(runner_id) do
     if Application.get_env(:athanor, :runner_channel_fetch_fault_runner_id) == runner_id do
       {:error, %RuntimeError{message: "injected fetch fault for runner #{runner_id}"}}
+    end
+  end
+
+  # Test seam: a configured Runner id forces only the optional post-consume-failure
+  # classification reload to fail. The guarded consume has already failed, so this
+  # loses only the richer internal replay signal; the wire response remains a
+  # generic credential rejection. No-op in prod (the key is unset).
+  defp maybe_inject_classification_fetch_fault(runner_id) do
+    if Application.get_env(:athanor, :runner_channel_classification_fetch_fault_runner_id) ==
+         runner_id do
+      raise "injected classification fetch fault for runner #{runner_id}"
     end
   end
 
@@ -413,11 +422,11 @@ defmodule AthanorWeb.RunnerChannel do
     {:reply, :ok, socket}
   end
 
-  defp no_matching_transition?(%Ash.Error.Invalid{errors: errors}) do
-    Enum.any?(errors, fn
-      %AshStateMachine.Errors.NoMatchingTransition{} -> true
-      _ -> false
-    end)
+  defp no_matching_transition?(error),
+    do: contains_error?(error, AshStateMachine.Errors.NoMatchingTransition)
+
+  defp contains_error?(%Ash.Error.Invalid{errors: errors}, error_module) do
+    Enum.any?(errors, &is_struct(&1, error_module))
   end
 
   defp unexpected_transition_error(socket, action, result) do

@@ -75,19 +75,46 @@ defmodule AthanorWeb.RunnerChannelRejectionTest do
 
     try do
       result = fun.()
-      {result, drain_repo_query_metadata(handler_id, [])}
+      metadata = drain_repo_query_metadata(handler_id, [], :await_first)
+      assert_observed_repo_query_telemetry!(metadata)
+      {result, metadata}
     after
       :telemetry.detach(handler_id)
     end
   end
 
-  defp drain_repo_query_metadata(handler_id, metadata) do
+  defp drain_repo_query_metadata(handler_id, metadata, mode) do
     receive do
-      {^handler_id, item} -> drain_repo_query_metadata(handler_id, [item | metadata])
+      {^handler_id, item} -> drain_repo_query_metadata(handler_id, [item | metadata], :drain)
     after
-      0 -> Enum.reverse(metadata)
+      repo_query_metadata_timeout(mode) -> finalize_repo_query_metadata(metadata)
     end
   end
+
+  defp repo_query_metadata_timeout(:await_first), do: 1_000
+  defp repo_query_metadata_timeout(:drain), do: 50
+
+  defp finalize_repo_query_metadata([]), do: flunk("expected repository query telemetry")
+  defp finalize_repo_query_metadata(metadata), do: Enum.reverse(metadata)
+
+  defp assert_observed_repo_query_telemetry!(metadata) do
+    unless Enum.any?(metadata, &runner_query_metadata?/1) do
+      flunk("expected Runner repository query telemetry")
+    end
+  end
+
+  defp runner_query_metadata?(%{query: query}) when is_binary(query),
+    do: String.contains?(query, ~s("runners"))
+
+  defp runner_query_metadata?(_metadata), do: false
+
+  defp consume_update_query_metadata?(%{query: query}) when is_binary(query) do
+    String.contains?(query, ~s(UPDATE "runners")) and
+      String.contains?(query, "boot_token_used_at") and
+      String.contains?(query, "session_token")
+  end
+
+  defp consume_update_query_metadata?(_metadata), do: false
 
   defp concurrent_join(runner_id, boot_token) do
     parent = self()
@@ -182,22 +209,17 @@ defmodule AthanorWeb.RunnerChannelRejectionTest do
 
     test "two concurrent joins with the same Boot Token produce one session and one replay warning",
          %{runner: runner} do
-      result_ref = make_ref()
-
-      log =
-        capture_log(
+      {{results, query_metadata}, log} =
+        with_log(
           [level: :debug, metadata: [:runner_id, :security_event]],
           fn ->
-            {results, query_metadata} =
-              collect_repo_query_metadata(fn ->
-                concurrent_join(runner.id, runner.boot_token)
-              end)
-
-            send(self(), {result_ref, results, query_metadata})
+            collect_repo_query_metadata(fn ->
+              concurrent_join(runner.id, runner.boot_token)
+            end)
           end
         )
 
-      assert_receive {^result_ref, results, query_metadata}
+      refute Enum.any?(query_metadata, &consume_update_query_metadata?/1)
 
       successes =
         Enum.filter(results, fn
@@ -243,11 +265,32 @@ defmodule AthanorWeb.RunnerChannelRejectionTest do
       refute Enum.any?(failures, fn {:error, reply} -> Map.has_key?(reply, :session_token) end)
     end
 
+    test "a classification reload fault after failed consume remains invalid_credentials",
+         %{runner: runner} do
+      {:ok, _reply, _socket} = connect_and_join(runner.id, %{"boot_token" => runner.boot_token})
+
+      Application.put_env(
+        :athanor,
+        :runner_channel_classification_fetch_fault_runner_id,
+        runner.id
+      )
+
+      on_exit(fn ->
+        Application.delete_env(:athanor, :runner_channel_classification_fetch_fault_runner_id)
+      end)
+
+      assert {:error, reply} = connect_and_join(runner.id, %{"boot_token" => runner.boot_token})
+      assert reply.reason == "invalid_credentials"
+      refute reply.reason == "try_again"
+    end
+
     test "missing params is rejected with invalid_credentials", %{runner: runner} do
       assert {:error, reply} = connect_and_join(runner.id, %{})
       assert reply.reason == "invalid_credentials"
     end
+  end
 
+  describe "invalid topic" do
     test "an unknown protocol-version topic is rejected at the socket (no such channel)" do
       # Only `runner:v1:*` is routed (RunnerSocket); an unknown version never
       # reaches a channel — Phoenix rejects it before any message exchange (PRD
