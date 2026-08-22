@@ -144,7 +144,7 @@ defmodule Athanor.Pipelines.Runner do
         ],
         select: runner
 
-    case Repo.update_all(query, []) do
+    case Repo.update_all(query, [], log: false, telemetry_event: false) do
       {1, [joined]} ->
         {:ok, joined}
 

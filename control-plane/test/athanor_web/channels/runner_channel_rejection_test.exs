@@ -54,6 +54,41 @@ defmodule AthanorWeb.RunnerChannelRejectionTest do
     |> Ash.update!()
   end
 
+  defp refute_contains_secret(haystack, secret) do
+    if String.contains?(haystack, secret) do
+      flunk("secret material appeared in captured output")
+    end
+  end
+
+  defp collect_repo_query_metadata(fun) do
+    handler_id = "runner-channel-rejection-#{System.unique_integer([:positive])}"
+    parent = self()
+
+    :telemetry.attach(
+      handler_id,
+      [:athanor, :repo, :query],
+      fn _event, _measurements, metadata, _config ->
+        send(parent, {handler_id, metadata})
+      end,
+      nil
+    )
+
+    try do
+      result = fun.()
+      {result, drain_repo_query_metadata(handler_id, [])}
+    after
+      :telemetry.detach(handler_id)
+    end
+  end
+
+  defp drain_repo_query_metadata(handler_id, metadata) do
+    receive do
+      {^handler_id, item} -> drain_repo_query_metadata(handler_id, [item | metadata])
+    after
+      0 -> Enum.reverse(metadata)
+    end
+  end
+
   defp concurrent_join(runner_id, boot_token) do
     parent = self()
 
@@ -111,7 +146,7 @@ defmodule AthanorWeb.RunnerChannelRejectionTest do
       assert log =~ "burned Boot Token replay"
       assert log =~ "runner_id=#{runner.id}"
       assert log =~ "security_event=burned_boot_token_replay"
-      refute log =~ runner.boot_token
+      refute_contains_secret(log, runner.boot_token)
     end
 
     test "unknown and expired Boot Tokens do not emit the burned-token replay warning",
@@ -142,7 +177,7 @@ defmodule AthanorWeb.RunnerChannelRejectionTest do
       refute expired_log =~ "burned Boot Token replay"
       refute unknown_log =~ "security_event=burned_boot_token_replay"
       refute expired_log =~ "security_event=burned_boot_token_replay"
-      refute expired_log =~ expired.boot_token
+      refute_contains_secret(expired_log, expired.boot_token)
     end
 
     test "two concurrent joins with the same Boot Token produce one session and one replay warning",
@@ -151,13 +186,18 @@ defmodule AthanorWeb.RunnerChannelRejectionTest do
 
       log =
         capture_log(
-          [level: :warning, metadata: [:runner_id, :security_event]],
+          [level: :debug, metadata: [:runner_id, :security_event]],
           fn ->
-            send(self(), {result_ref, concurrent_join(runner.id, runner.boot_token)})
+            {results, query_metadata} =
+              collect_repo_query_metadata(fn ->
+                concurrent_join(runner.id, runner.boot_token)
+              end)
+
+            send(self(), {result_ref, results, query_metadata})
           end
         )
 
-      assert_receive {^result_ref, results}
+      assert_receive {^result_ref, results, query_metadata}
 
       successes =
         Enum.filter(results, fn
@@ -185,7 +225,21 @@ defmodule AthanorWeb.RunnerChannelRejectionTest do
       assert log =~ "runner_id=#{runner.id}"
       assert log =~ "security_event=burned_boot_token_replay"
       assert length(Regex.scan(~r/burned Boot Token replay/, log)) == 1
-      refute log =~ runner.boot_token
+
+      query_log_surface =
+        query_metadata
+        |> Enum.flat_map(fn metadata ->
+          [
+            metadata.query,
+            inspect(metadata.params),
+            inspect(metadata.cast_params),
+            inspect(metadata.options)
+          ]
+        end)
+        |> Enum.join("\n")
+
+      refute_contains_secret(log, runner.boot_token)
+      refute_contains_secret(query_log_surface, runner.boot_token)
       refute Enum.any?(failures, fn {:error, reply} -> Map.has_key?(reply, :session_token) end)
     end
 
