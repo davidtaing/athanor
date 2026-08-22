@@ -21,6 +21,10 @@ defmodule Athanor.Pipelines.Runner do
     domain: Athanor.Pipelines,
     data_layer: AshPostgres.DataLayer
 
+  import Ecto.Query, only: [from: 2]
+
+  alias Athanor.Repo
+
   postgres do
     table "runners"
     repo Athanor.Repo
@@ -64,31 +68,17 @@ defmodule Athanor.Pipelines.Runner do
       accept [:container_id]
     end
 
-    # First join: burn the Boot Token and issue a Session Token. Fails if the
-    # token is already burned or expired (a duplicate/late join).
+    # First join: burn the Boot Token and issue a Session Token. The filter is
+    # part of the UPDATE, so exactly one unburned, unexpired matching token can
+    # be consumed even when two join attempts race.
     update :join do
+      # This manual action is a single guarded UPDATE, so it remains atomic even
+      # though Ash cannot prove that through builtin atomic-change callbacks.
       require_atomic? false
 
-      change fn changeset, _context ->
-        runner = changeset.data
+      argument :boot_token, :string, allow_nil?: false, sensitive?: true
 
-        cond do
-          not is_nil(runner.boot_token_used_at) ->
-            Ash.Changeset.add_error(changeset, field: :boot_token, message: "already used")
-
-          DateTime.compare(DateTime.utc_now(), runner.boot_token_expires_at) == :gt ->
-            Ash.Changeset.add_error(changeset, field: :boot_token, message: "expired")
-
-          true ->
-            changeset
-            |> Ash.Changeset.force_change_attribute(:boot_token_used_at, DateTime.utc_now())
-            |> Ash.Changeset.force_change_attribute(:joined_at, DateTime.utc_now())
-            |> Ash.Changeset.force_change_attribute(
-              :session_token,
-              Athanor.Pipelines.Runner.random_token()
-            )
-        end
-      end
+      manual &Athanor.Pipelines.Runner.consume_boot_token/2
     end
   end
 
@@ -129,6 +119,38 @@ defmodule Athanor.Pipelines.Runner do
   @doc false
   def random_token do
     :crypto.strong_rand_bytes(32) |> Base.url_encode64(padding: false)
+  end
+
+  @doc false
+  def consume_boot_token(changeset, _context) do
+    runner = changeset.data
+    boot_token = Ash.Changeset.get_argument(changeset, :boot_token)
+    now = DateTime.utc_now()
+
+    query =
+      from runner in __MODULE__,
+        where:
+          runner.id == ^runner.id and
+            runner.boot_token == ^boot_token and
+            is_nil(runner.boot_token_used_at) and
+            runner.boot_token_expires_at >= ^now,
+        update: [
+          set: [
+            boot_token_used_at: ^now,
+            joined_at: ^now,
+            session_token: ^random_token(),
+            updated_at: ^now
+          ]
+        ],
+        select: runner
+
+    case Repo.update_all(query, []) do
+      {1, [joined]} ->
+        {:ok, joined}
+
+      {0, []} ->
+        {:error, Ash.Error.Changes.StaleRecord.exception(resource: __MODULE__)}
+    end
   end
 
   @doc """

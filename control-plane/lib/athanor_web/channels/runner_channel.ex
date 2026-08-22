@@ -202,8 +202,7 @@ defmodule AthanorWeb.RunnerChannel do
 
     with {:ok, runner} <- fetch_runner(runner_id),
          true <- secure_compare(runner.boot_token, boot_token),
-         :ok <- reject_burned_boot_token_replay(runner),
-         {:ok, joined} <- burn_boot_token(runner) do
+         {:ok, joined} <- burn_boot_token(runner, boot_token) do
       {:ok, joined, joined.session_token}
     else
       {:error, :invalid_credentials, detail} -> {:error, :invalid_credentials, detail}
@@ -220,8 +219,6 @@ defmodule AthanorWeb.RunnerChannel do
 
   defp authenticate(_runner_id, _params),
     do: {:error, :invalid_credentials, "missing credentials"}
-
-  defp reject_burned_boot_token_replay(%Runner{boot_token_used_at: nil}), do: :ok
 
   defp reject_burned_boot_token_replay(%Runner{} = runner) do
     Logger.warning("runner_channel burned Boot Token replay detected for runner #{runner.id}",
@@ -260,17 +257,44 @@ defmodule AthanorWeb.RunnerChannel do
     end)
   end
 
-  defp burn_boot_token(runner) do
+  defp burn_boot_token(runner, boot_token) do
     runner
-    |> Ash.Changeset.for_update(:join, %{})
+    |> Ash.Changeset.for_update(:join, %{boot_token: boot_token})
     |> Ash.update()
     |> case do
       {:ok, joined} ->
         {:ok, joined}
 
-      # The :join action adds a field error when the token is already burned or
-      # expired — a credential rejection, not a transient fault.
-      {:error, %Ash.Error.Invalid{}} ->
+      # The :join action is a guarded atomic UPDATE. A zero-row update means the
+      # token was burned, expired, or no longer matched by the time the consume
+      # reached Postgres. Re-read once to distinguish burned-token replay for the
+      # internal signal while keeping the external response generic.
+      {:error, %Ash.Error.Invalid{} = error} ->
+        if stale_record?(error) do
+          classify_failed_burn(runner.id, boot_token)
+        else
+          :credential_error
+        end
+    end
+  end
+
+  defp stale_record?(%Ash.Error.Invalid{errors: errors}) do
+    Enum.any?(errors, fn
+      %Ash.Error.Changes.StaleRecord{} -> true
+      _ -> false
+    end)
+  end
+
+  defp classify_failed_burn(runner_id, boot_token) do
+    case fetch_runner(runner_id) do
+      {:ok, %Runner{} = runner} ->
+        if not is_nil(runner.boot_token_used_at) and secure_compare(runner.boot_token, boot_token) do
+          reject_burned_boot_token_replay(runner)
+        else
+          :credential_error
+        end
+
+      {:error, :invalid_credentials, _detail} ->
         :credential_error
     end
   end

@@ -15,6 +15,7 @@ defmodule AthanorWeb.RunnerChannelRejectionTest do
   use AthanorWeb.ChannelCase, async: false
 
   alias Athanor.Pipelines
+  alias Athanor.Pipelines.Runner
   alias Athanor.Provisioner.Recorder
   alias Athanor.Scheduler
   alias AthanorWeb.RunnerSocket
@@ -38,8 +39,8 @@ defmodule AthanorWeb.RunnerChannelRejectionTest do
     {:ok, runner: runner}
   end
 
-  defp connect_and_join(runner_id, params) do
-    {:ok, socket} = connect(RunnerSocket, %{})
+  defp connect_and_join(runner_id, params, opts \\ []) do
+    {:ok, socket} = connect(RunnerSocket, %{}, opts)
     subscribe_and_join(socket, "runner:v1:#{runner_id}", params)
   end
 
@@ -51,6 +52,32 @@ defmodule AthanorWeb.RunnerChannelRejectionTest do
       DateTime.add(DateTime.utc_now(), -1, :second)
     )
     |> Ash.update!()
+  end
+
+  defp concurrent_join(runner_id, boot_token) do
+    parent = self()
+
+    tasks =
+      for _ <- 1..2 do
+        Task.async(fn ->
+          send(parent, {:join_ready, self()})
+
+          receive do
+            :join_now -> :ok
+          end
+
+          connect_and_join(runner_id, %{"boot_token" => boot_token}, test_process: parent)
+        end)
+      end
+
+    ready_pids =
+      for _ <- tasks do
+        assert_receive {:join_ready, pid}, 1_000
+        pid
+      end
+
+    Enum.each(ready_pids, &send(&1, :join_now))
+    Task.await_many(tasks, 5_000)
   end
 
   describe "invalid_credentials (fatal)" do
@@ -116,6 +143,50 @@ defmodule AthanorWeb.RunnerChannelRejectionTest do
       refute unknown_log =~ "security_event=burned_boot_token_replay"
       refute expired_log =~ "security_event=burned_boot_token_replay"
       refute expired_log =~ expired.boot_token
+    end
+
+    test "two concurrent joins with the same Boot Token produce one session and one replay warning",
+         %{runner: runner} do
+      result_ref = make_ref()
+
+      log =
+        capture_log(
+          [level: :warning, metadata: [:runner_id, :security_event]],
+          fn ->
+            send(self(), {result_ref, concurrent_join(runner.id, runner.boot_token)})
+          end
+        )
+
+      assert_receive {^result_ref, results}
+
+      successes =
+        Enum.filter(results, fn
+          {:ok, _reply, _socket} -> true
+          _ -> false
+        end)
+
+      failures =
+        Enum.filter(results, fn
+          {:error, _reply} -> true
+          _ -> false
+        end)
+
+      assert [{:ok, success_reply, _socket}] = successes
+      assert [{:error, failure_reply}] = failures
+      assert success_reply.verdict == "continue"
+      assert is_binary(success_reply.session_token)
+      assert failure_reply.reason == "invalid_credentials"
+
+      consumed = Ash.get!(Runner, runner.id)
+      assert consumed.boot_token_used_at
+      assert consumed.session_token == success_reply.session_token
+
+      assert log =~ "burned Boot Token replay"
+      assert log =~ "runner_id=#{runner.id}"
+      assert log =~ "security_event=burned_boot_token_replay"
+      assert length(Regex.scan(~r/burned Boot Token replay/, log)) == 1
+      refute log =~ runner.boot_token
+      refute Enum.any?(failures, fn {:error, reply} -> Map.has_key?(reply, :session_token) end)
     end
 
     test "missing params is rejected with invalid_credentials", %{runner: runner} do
